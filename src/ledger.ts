@@ -31,13 +31,23 @@ export interface Ledger<T extends object> {
      * as a new object: the stored row merged with the incoming one.
      */
     retain: (holder: Holder, rows: readonly T[]) => LedgerWrites<T>
-    /** Replace stored rows with `rows` under the same rule as `retain`, adding no holder; a row not stored is skipped. */
+    /**
+     * Replace stored rows with `rows` under the same rule as `retain`, adding
+     * no holder; a row not stored is skipped. The server confirmed each row,
+     * so every holder may `hold` it again.
+     */
     refresh: (rows: readonly T[]) => LedgerWrites<T>
     /** Drop `holder`'s reference to `ids` (all of them when omitted). Returns ids with no holder left, now removed. */
     release: (holder: Holder, ids?: Iterable<string>) => string[]
+    /**
+     * Release `ids` from `holder` because the server said they left it (a
+     * delete or a leave). Until `holder` retains a row again, `hold` does
+     * not give it back from the copy another holder keeps.
+     */
+    releaseDeleted: (holder: Holder, ids: Iterable<string>) => string[]
     /** Set `holder`'s references to exactly `rows`. */
     replace: (holder: Holder, rows: readonly T[]) => LedgerWrites<T> & { removed: string[] }
-    /** Reference the stored rows among `ids` for `holder`, writing nothing. */
+    /** Reference the stored rows among `ids` for `holder`, writing nothing; skips rows `holder` released as deleted. */
     hold: (holder: Holder, ids: Iterable<string>) => void
     /** Remove the row from every holder. False when absent. */
     releaseAll: (id: string) => boolean
@@ -53,7 +63,8 @@ export const ACCEPTED: Holder = { holder: 'accepted' }
 /** The whole collection, in eager mode. */
 export const EAGER: Holder = { holder: 'eager' }
 
-type Entry<T> = { row: T; holders: Set<Holder> }
+// `deletedFor`: holders that `releaseDeleted` released the row from.
+type Entry<T> = { row: T; holders: Set<Holder>; deletedFor?: Set<Holder> }
 
 export function createLedger<T extends object>(): Ledger<T> {
     const entries = new Map<string, Entry<T>>()
@@ -78,6 +89,17 @@ export function createLedger<T extends object>(): Ledger<T> {
         ids?.delete(id)
         if (ids?.size === 0) byHolder.delete(holder)
         journal?.push(() => link(id, entry, holder))
+    }
+
+    function setDeleted(entry: Entry<T>, holder: Holder, deleted: boolean): void {
+        if (deleted === (entry.deletedFor?.has(holder) ?? false)) return
+        if (deleted) {
+            entry.deletedFor ??= new Set()
+            entry.deletedFor.add(holder)
+        } else {
+            entry.deletedFor?.delete(holder)
+        }
+        journal?.push(() => setDeleted(entry, holder, !deleted))
     }
 
     function put(id: string, entry: Entry<T>): void {
@@ -132,6 +154,7 @@ export function createLedger<T extends object>(): Ledger<T> {
                 continue
             }
             link(id, entry, holder)
+            setDeleted(entry, holder, false)
             update(entry, incoming, writes)
         }
         return writes
@@ -142,7 +165,9 @@ export function createLedger<T extends object>(): Ledger<T> {
         for (const incoming of rows) {
             const id = idOf(incoming)
             const entry = id === undefined ? undefined : entries.get(id)
-            if (entry) update(entry, incoming, writes)
+            if (!entry) continue
+            for (const holder of [...(entry.deletedFor ?? [])]) setDeleted(entry, holder, false)
+            update(entry, incoming, writes)
         }
         return writes
     }
@@ -175,6 +200,16 @@ export function createLedger<T extends object>(): Ledger<T> {
         retain,
         refresh,
         release,
+        // Marks the row even when `holder` does not hold it: a subset whose
+        // row came only on its topic must not take it from another topic.
+        releaseDeleted(holder, ids) {
+            const listed = [...ids]
+            for (const id of listed) {
+                const entry = entries.get(id)
+                if (entry) setDeleted(entry, holder, true)
+            }
+            return release(holder, listed)
+        },
         replace(holder, rows) {
             const keep = new Set(idsOf(rows))
             const stale = [...(byHolder.get(holder) ?? [])].filter(id => !keep.has(id))
@@ -184,7 +219,7 @@ export function createLedger<T extends object>(): Ledger<T> {
         hold(holder, ids) {
             for (const id of ids) {
                 const entry = entries.get(id)
-                if (entry) link(id, entry, holder)
+                if (entry && !entry.deletedFor?.has(holder)) link(id, entry, holder)
             }
         },
         releaseAll(id) {

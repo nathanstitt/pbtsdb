@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 > Releases 0.1.0 through 0.6.3 were reconstructed from git history after the
 > fact, so they summarise each release rather than record it contemporaneously.
 
+## [2.1.6] - 2026-12-05
+
+### Fixed
+
+- A row deleted on the server could stay in the store when one of its realtime
+  topics closed at the moment of the delete. The SDK removes a closing topic's
+  listener at once, so that topic lost its delete event and kept the row. When
+  the topic then released its rows, they went to every live query that matched
+  them, also to the queries whose delete had already arrived, so the row never
+  left. A query that receives a delete or a leave for a row no longer gets the
+  row back from another holder's copy until a load, realtime event or
+  `accept()` brings it from the server again.
+
 ## [Unreleased]
 
 ### Added
