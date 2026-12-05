@@ -731,10 +731,14 @@ export function buildCollection<Schema extends SchemaDeclaration, C extends keyo
         expand: string | undefined
     ): Promise<void> | undefined {
         if (event.action === 'delete') {
+            // Another topic may still hold the row: its delete can be lost
+            // when the SDK removes the topic's listener as the topic closes.
+            // When that topic releases its rows, rehome() must not give the
+            // row back to the holders this delete released.
             const applied =
                 topic === '*'
                     ? membership.dropAll([id])
-                    : membership.drop(
+                    : membership.dropDeleted(
                           [
                               topic,
                               ...adapter.subsetsFor(topic),

@@ -37,6 +37,12 @@ export interface Membership<T extends object> {
     confirm: (keeper: Holder, holders: readonly Holder[], ids: Iterable<string>) => Applied
     /** Release `ids` (all of theirs when omitted) from `holders`; rows at zero leave. */
     drop: (holders: readonly Holder[], ids?: Iterable<string>) => Applied
+    /**
+     * Like `drop`, for ids the server deleted from, or moved out of,
+     * `holders`. `hold` does not give a row back to these holders until a
+     * land, reconcile or accept brings it from the server again.
+     */
+    dropDeleted: (holders: readonly Holder[], ids: Iterable<string>) => Applied
     /** Remove `ids` from every holder. */
     dropAll: (ids: Iterable<string>) => Applied
     /** Reference the stored rows among `ids` for each of `holders`; no row changes. */
@@ -103,6 +109,24 @@ export function createMembership<T extends object>(deps: MembershipDeps<T>): Mem
         }
     }
 
+    function release(
+        holders: readonly Holder[],
+        ids: Iterable<string> | undefined,
+        releaseFrom: (holder: Holder, ids: string[]) => string[]
+    ): Change<T> {
+        const listed = ids ? [...ids] : undefined
+        const removed: string[] = []
+        const gone: T[] = []
+        for (const holder of holders) {
+            const held = listed ?? ledger.idsOf(holder)
+            const before = rowsBefore(held)
+            const released = releaseFrom(holder, held)
+            removed.push(...released)
+            gone.push(...pick(before, released))
+        }
+        return { writes: writesFor([], NO_WRITES, removed), gone }
+    }
+
     // The ledger change and its sync transaction succeed or fail together:
     // a throwing write rolls the ledger back, so the two never disagree.
     function apply(change: () => Change<T>): Applied {
@@ -151,20 +175,8 @@ export function createMembership<T extends object>(deps: MembershipDeps<T>): Mem
                 releaseKept(keeper, holders, ids)
                 return { writes: [], gone: [] }
             }),
-        drop: (holders, ids) =>
-            apply(() => {
-                const listed = ids ? [...ids] : undefined
-                const removed: string[] = []
-                const gone: T[] = []
-                for (const holder of holders) {
-                    const held = listed ?? ledger.idsOf(holder)
-                    const before = rowsBefore(held)
-                    const released = ledger.release(holder, held)
-                    removed.push(...released)
-                    gone.push(...pick(before, released))
-                }
-                return { writes: writesFor([], NO_WRITES, removed), gone }
-            }),
+        drop: (holders, ids) => apply(() => release(holders, ids, ledger.release)),
+        dropDeleted: (holders, ids) => apply(() => release(holders, ids, ledger.releaseDeleted)),
         hold: (holders, ids) =>
             apply(() => {
                 const listed = [...ids]
